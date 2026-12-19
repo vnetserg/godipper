@@ -1,4 +1,12 @@
+//! Immutable sorted string tables with bytewise key ordering and a sparse block index.
+//!
+//! The header is followed by length-prefixed key/value pairs, then index entries
+//! containing each block's first key and file offset. The footer stores its magic,
+//! the index offset, and a CRC32 of all preceding bytes. Lengths are little-endian
+//! u32s and offsets are little-endian u64s.
+
 use std::{
+    cmp::Ordering,
     fs::File,
     io::{self, BufWriter, Write},
     os::unix::fs::FileExt,
@@ -6,6 +14,9 @@ use std::{
 };
 
 use crc32fast::Hasher as CrcHasher;
+
+#[cfg(test)]
+mod tests;
 
 pub struct SstBuilder<K, V> {
     records: Vec<Record<K, V>>,
@@ -29,13 +40,14 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
         Self::default()
     }
 
+    /// Add a record in any order. For repeated keys, lookups return the last value added.
     pub fn add(&mut self, key: K, value: V) {
         self.records.push(Record { key, value });
     }
 
     pub fn build_into(mut self, writer: impl Write) -> io::Result<()> {
         self.records
-            .sort_unstable_by(|l, r| l.key.as_ref().cmp(r.key.as_ref()));
+            .sort_by(|l, r| l.key.as_ref().cmp(r.key.as_ref()));
 
         let mut writer = SstWriter::new(writer);
         writer.write_header()?;
@@ -46,76 +58,92 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
     }
 
     pub fn build_into_file(self, path: &Path) -> io::Result<()> {
-        let writer = BufWriter::new(File::options().create_new(true).append(true).open(path)?);
-        self.build_into(writer)
+        self.build_into(BufWriter::new(File::create_new(path)?))
     }
 }
 
 struct IndexRecord<K> {
     key: K,
-    offset: usize,
+    offset: u64,
 }
 
 pub struct SstHandle {
     reader: SstReader,
-    meta: SstMeta,
+    index_offset: u64,
     index: Vec<IndexRecord<Vec<u8>>>,
 }
 
 impl SstHandle {
+    /// Verify the file checksum and load the block index into memory.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path?);
-        let mut reader = SstReader::new(file);
-
-        reader.verify_header()?;
-
+        let reader = SstReader::new(File::open(path)?);
         let meta = reader.read_meta()?;
-        let index = reader.read_index(meta.index_offset);
+        reader.verify_header()?;
+        reader.verify_crc(&meta)?;
+        let index = reader.read_index(&meta)?;
 
         Ok(Self {
             reader,
-            meta,
+            index_offset: meta.index_offset,
             index,
         })
     }
 
     pub fn get(&mut self, key: impl AsRef<[u8]>) -> io::Result<Option<Vec<u8>>> {
-        let Some((block_start, block_end)) = self.find_block(key.as_ref()) else {
+        let key = key.as_ref();
+        let Some((block_start, block_end)) = self.find_block(key) else {
             return Ok(None);
         };
-        for mb_record in self.reader.iter_records_in_range(block_start, block_end) {
-            let record = mb_record?;
-            if record.key == key.as_ref() {
-                return Ok(Some(record.value));
+        let block = self.reader.read_range(block_start, block_end)?;
+        let mut input = block.as_slice();
+        let mut found = None;
+        while !input.is_empty() {
+            let record_key = read_preflen(&mut input)?;
+            let value = read_preflen(&mut input)?;
+            match record_key.cmp(key) {
+                Ordering::Less => continue,
+                Ordering::Equal => found = Some(value),
+                Ordering::Greater => break,
             }
         }
-        Ok(None)
+        Ok(found.map(<[u8]>::to_vec))
     }
 
-    fn find_block(&self, key: &[u8]) -> Option<(usize, usize)> {
-        let block_index = match self.index.binary_search_by(|v| v.key.cmp(key)) {
-            Ok(i) => i,
-            Err(0) => return None,
-            Err(i) => i - 1,
-        };
-        let block_start = self.index[block_index].offset;
-        let block_end = self
+    fn find_block(&self, key: &[u8]) -> Option<(u64, u64)> {
+        // Equal keys can span multiple blocks. Pick the last possible match.
+        let next = self
             .index
-            .get(block_start + 1)
-            .map(|r| r.offset)
-            .unwrap_or(self.meta.index_offset);
+            .partition_point(|entry| entry.key.as_slice() <= key);
+        let block_start = self.index[next.checked_sub(1)?].offset;
+        let block_end = self.index.get(next).map_or(self.index_offset, |r| r.offset);
         Some((block_start, block_end))
     }
 }
 
 struct SstMeta {
-    index_offset: usize,
+    index_offset: u64,
+    footer_offset: u64,
     crc: u32,
 }
 
 const SST_MAGIC_HEADER: &[u8] = b"\x42SSTGODEEPHEADER";
 const SST_MAGIC_FOOTER: &[u8] = b"\x42SSTGODEEPFOOTER";
-const SST_TARGET_BLOCK_SIZE: usize = 4096;
+const SST_TARGET_BLOCK_SIZE: u64 = 4096;
+
+fn read_array<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
+    let (bytes, rest) = input.split_first_chunk().ok_or_else(data_error)?;
+    *input = rest;
+    Ok(*bytes)
+}
+
+fn read_preflen<'a>(input: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    let len = u32::from_le_bytes(read_array(input)?) as usize;
+    input.split_off(..len).ok_or_else(data_error)
+}
+
+fn data_error() -> io::Error {
+    io::Error::from(io::ErrorKind::InvalidData)
+}
 
 struct SstReader {
     file: File,
@@ -126,33 +154,90 @@ impl SstReader {
         Self { file }
     }
 
-    fn verify_header(&mut self) -> io::Result<()> {
+    fn verify_header(&self) -> io::Result<()> {
         let mut buffer = [0u8; SST_MAGIC_HEADER.len()];
-        self.file.read_exact_at(&mut buffer, 0);
-        if &buffer != SST_MAGIC_HEADER {
-            return Err(Self::data_error());
+        self.file.read_exact_at(&mut buffer, 0)?;
+        if buffer != SST_MAGIC_HEADER {
+            return Err(data_error());
         }
         Ok(())
     }
 
-    fn read_meta(&mut self) -> io::Result<SstMeta> {
+    fn read_meta(&self) -> io::Result<SstMeta> {
         const FOOTER_LEN: usize = SST_MAGIC_FOOTER.len() + 8 + 4;
 
-        let os_meta = self.file.metadata()?;
-        let Some(sst_footer_offset) = (os_meta.len() as usize).checked_sub(FOOTER_LEN) else {
-            return Err(Self::data_error());
-        };
-
+        let footer_offset = self
+            .file
+            .metadata()?
+            .len()
+            .checked_sub(FOOTER_LEN as u64)
+            .ok_or_else(data_error)?;
         let mut buffer = [0u8; FOOTER_LEN];
-        self.file.read_exact_at(&mut buffer, sst_footer_offset)?;
-
-        if &buffer[..SST_MAGIC_FOOTER.len()] != SST_MAGIC_FOOTER {
-            return Err(Self::data_error());
+        self.file.read_exact_at(&mut buffer, footer_offset)?;
+        let mut input = buffer
+            .strip_prefix(SST_MAGIC_FOOTER)
+            .ok_or_else(data_error)?;
+        let index_offset = u64::from_le_bytes(read_array(&mut input)?);
+        let crc = u32::from_le_bytes(read_array(&mut input)?);
+        if !(SST_MAGIC_HEADER.len() as u64..=footer_offset).contains(&index_offset) {
+            return Err(data_error());
         }
+        Ok(SstMeta {
+            index_offset,
+            footer_offset,
+            crc,
+        })
     }
 
-    fn data_error() -> io::Error {
-        io::Error::from(io::ErrorKind::InvalidData)
+    fn verify_crc(&self, meta: &SstMeta) -> io::Result<()> {
+        // The checksum covers everything up to its own four bytes.
+        let end = meta.footer_offset + SST_MAGIC_FOOTER.len() as u64 + 8;
+        let mut crc = CrcHasher::new();
+        let mut buffer = [0; 64 * 1024];
+        let mut offset = 0;
+        while offset < end {
+            let len = (end - offset).min(buffer.len() as u64) as usize;
+            self.file.read_exact_at(&mut buffer[..len], offset)?;
+            crc.update(&buffer[..len]);
+            offset += len as u64;
+        }
+        if crc.finalize() != meta.crc {
+            return Err(data_error());
+        }
+        Ok(())
+    }
+
+    fn read_range(&self, start: u64, end: u64) -> io::Result<Vec<u8>> {
+        let len = end.checked_sub(start).ok_or_else(data_error)?;
+        let mut bytes = vec![0; usize::try_from(len).map_err(|_| data_error())?];
+        self.file.read_exact_at(&mut bytes, start)?;
+        Ok(bytes)
+    }
+
+    fn read_index(&self, meta: &SstMeta) -> io::Result<Vec<IndexRecord<Vec<u8>>>> {
+        let bytes = self.read_range(meta.index_offset, meta.footer_offset)?;
+        let mut input = bytes.as_slice();
+        let mut index: Vec<IndexRecord<Vec<u8>>> = Vec::new();
+        while !input.is_empty() {
+            let key = read_preflen(&mut input)?.to_vec();
+            let offset = u64::from_le_bytes(read_array(&mut input)?);
+            if offset >= meta.index_offset
+                || index
+                    .last()
+                    .is_some_and(|prev| prev.offset >= offset || prev.key > key)
+            {
+                return Err(data_error());
+            }
+            index.push(IndexRecord { key, offset });
+        }
+        // The first block starts immediately after the header, or the table is empty.
+        let data_start = index
+            .first()
+            .map_or(meta.index_offset, |entry| entry.offset);
+        if data_start != SST_MAGIC_HEADER.len() as u64 {
+            return Err(data_error());
+        }
+        Ok(index)
     }
 }
 
@@ -160,8 +245,8 @@ struct SstWriter<W, K> {
     inner: W,
     crc: CrcHasher,
     index: Vec<IndexRecord<K>>,
-    current_offset: usize,
-    last_block_offset: usize,
+    current_offset: u64,
+    last_block_offset: u64,
 }
 
 impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
@@ -206,18 +291,19 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
 
         self.write(SST_MAGIC_FOOTER)?;
         self.write(&index_offset.to_le_bytes())?;
-        self.inner.write_all(&self.crc.finalize().to_le_bytes())
+        self.inner.write_all(&self.crc.finalize().to_le_bytes())?;
+        self.inner.flush()
     }
 
     fn write_preflen(&mut self, data: &[u8]) -> io::Result<()> {
-        assert!(data.len() <= u32::MAX as usize);
-        self.write(&(data.len() as u32).to_le_bytes())?;
-        self.write(data.as_ref())
+        let len = u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        self.write(&len.to_le_bytes())?;
+        self.write(data)
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         self.crc.update(data);
-        self.current_offset += data.len();
+        self.current_offset += data.len() as u64;
         self.inner.write_all(data)
     }
 }
