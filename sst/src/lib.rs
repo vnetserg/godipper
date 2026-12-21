@@ -40,7 +40,6 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
         Self::default()
     }
 
-    /// Add a record in any order. For repeated keys, lookups return the last value added.
     pub fn add(&mut self, key: K, value: V) {
         self.records.push(Record { key, value });
     }
@@ -65,6 +64,31 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
     }
 }
 
+pub struct SstSortedBuilder<W, K> {
+    writer: SstWriter<W, K>,
+}
+
+impl<W: Write, K: AsRef<[u8]>> SstSortedBuilder<W, K> {
+    pub fn open(writer: W) -> io::Result<Self> {
+        let mut writer = SstWriter::new(writer);
+        writer.write_header()?;
+        Ok(Self { writer })
+    }
+
+    pub fn open_file(path: &Path) -> io::Result<SstSortedBuilder<impl Write, K>> {
+        let writer = BufWriter::new(File::create_new(path)?);
+        SstSortedBuilder::open(writer)
+    }
+
+    pub fn append(&mut self, key: K, value: impl AsRef<[u8]>) -> io::Result<()> {
+        self.writer.write_record(key, value.as_ref())
+    }
+
+    pub fn finalize(self) -> io::Result<()> {
+        self.writer.write_index_and_footer()
+    }
+}
+
 struct IndexRecord<K> {
     key: K,
     offset: u64,
@@ -77,7 +101,6 @@ pub struct SstHandle {
 }
 
 impl SstHandle {
-    /// Verify the file checksum and load the block index into memory.
     pub fn open(path: &Path) -> io::Result<Self> {
         let reader = SstReader::new(File::open(path)?);
         let meta = reader.read_meta()?;
@@ -106,8 +129,7 @@ impl SstHandle {
                 break None;
             }
 
-            let record_key = read_preflen(&mut input)?;
-            let value = read_preflen(&mut input)?;
+            let (record_key, value) = read_record(&mut input)?;
             match record_key.cmp(key) {
                 Ordering::Less => continue,
                 Ordering::Equal => break Some(value),
@@ -118,13 +140,32 @@ impl SstHandle {
         Ok(found.map(<[u8]>::to_vec))
     }
 
+    pub fn scan(&self, mut visit: impl FnMut(&[u8], &[u8])) -> io::Result<()> {
+        for i in 0..self.index.len() {
+            let (start, end) = self.block_bounds(i);
+            let block = self.reader.read_range(start, end)?;
+            let mut input = block.as_slice();
+            while !input.is_empty() {
+                let (key, value) = read_record(&mut input)?;
+                visit(key, value);
+            }
+        }
+        Ok(())
+    }
+
     fn find_block(&self, key: &[u8]) -> Option<(u64, u64)> {
         let next = self
             .index
             .partition_point(|entry| entry.key.as_slice() <= key);
-        let block_start = self.index[next.checked_sub(1)?].offset;
-        let block_end = self.index.get(next).map_or(self.index_offset, |r| r.offset);
-        Some((block_start, block_end))
+        Some(self.block_bounds(next.checked_sub(1)?))
+    }
+
+    fn block_bounds(&self, i: usize) -> (u64, u64) {
+        let end = self
+            .index
+            .get(i + 1)
+            .map_or(self.index_offset, |r| r.offset);
+        (self.index[i].offset, end)
     }
 }
 
@@ -147,6 +188,10 @@ fn read_array<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
 fn read_preflen<'a>(input: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     let len = u32::from_le_bytes(read_array(input)?) as usize;
     input.split_off(..len).ok_or_else(data_error)
+}
+
+fn read_record<'a>(input: &mut &'a [u8]) -> io::Result<(&'a [u8], &'a [u8])> {
+    Ok((read_preflen(input)?, read_preflen(input)?))
 }
 
 fn data_error() -> io::Error {

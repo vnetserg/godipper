@@ -30,6 +30,29 @@ fn empty_table_has_no_matches() {
     let mut table = open_bytes(&bytes).unwrap();
     assert_eq!(table.get("").unwrap(), None);
     assert_eq!(table.get("missing").unwrap(), None);
+    table.scan(|_, _| panic!("unexpected record")).unwrap();
+}
+
+#[test]
+fn scan_visits_all_records_in_key_order_across_blocks() {
+    let mut builder = SstBuilder::new();
+    builder.add("z", vec![3]);
+    builder.add("", vec![1; 8192]);
+    builder.add("a", vec![]);
+    let table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+
+    let mut records = Vec::new();
+    table
+        .scan(|key, value| records.push((key.to_vec(), value.to_vec())))
+        .unwrap();
+    assert_eq!(
+        records,
+        vec![
+            (vec![], vec![1; 8192]),
+            (b"a".to_vec(), vec![]),
+            (b"z".to_vec(), vec![3]),
+        ]
+    );
 }
 
 #[test]
@@ -175,6 +198,9 @@ fn record_lengths_cannot_cross_the_block_boundary() {
 
     let result = open_bytes(&bytes).and_then(|mut table| table.get("a"));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+    let scan = open_bytes(&bytes).and_then(|table| table.scan(|_, _| {}));
+    assert_eq!(scan.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
