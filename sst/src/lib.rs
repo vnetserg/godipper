@@ -278,7 +278,9 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
         self.write_preflen(key.as_ref())?;
         self.write_preflen(value)?;
 
-        if self.index.is_empty() || start_offset - self.last_block_offset >= SST_TARGET_BLOCK_SIZE {
+        if self.index.is_empty()
+            || self.current_offset - self.last_block_offset >= SST_TARGET_BLOCK_SIZE
+        {
             self.index.push(IndexRecord {
                 key,
                 offset: start_offset,
