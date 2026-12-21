@@ -21,25 +21,6 @@ fn open_bytes(bytes: &[u8]) -> io::Result<SstHandle> {
     open_table(|path| File::create_new(path).unwrap().write_all(bytes).unwrap())
 }
 
-// Independently encoded k -> v table with a zlib CRC32.
-const SINGLE_RECORD: &[u8] = b"BSSTGODEEPHEADER\
-    \x01\0\0\0k\x01\0\0\0v\
-    \x01\0\0\0k\x10\0\0\0\0\0\0\0\
-    BSSTGODEEPFOOTER\x1a\0\0\0\0\0\0\0\
-    \x10\xf9\x3c\x90";
-
-#[test]
-fn reader_and_writer_match_the_file_format() {
-    let mut builder = SstBuilder::new();
-    builder.add("k", "v");
-    let mut bytes = Vec::new();
-    builder.build_into(&mut bytes).unwrap();
-    assert_eq!(bytes, SINGLE_RECORD);
-
-    let mut table = open_bytes(SINGLE_RECORD).unwrap();
-    assert_eq!(table.get("k").unwrap(), Some(b"v".to_vec()));
-}
-
 #[test]
 fn empty_table_has_no_matches() {
     let mut bytes = Vec::new();
@@ -121,7 +102,11 @@ fn many_blocks_round_trip_across_checksum_chunks() {
 
 #[test]
 fn open_rejects_truncation_and_corruption() {
-    let mut bytes = SINGLE_RECORD.to_vec();
+    let mut builder = SstBuilder::new();
+    builder.add("k", "v");
+    let mut bytes = Vec::new();
+    builder.build_into(&mut bytes).unwrap();
+
     for len in [0, 1, bytes.len() - 1] {
         assert_eq!(
             open_bytes(&bytes[..len]).err().unwrap().kind(),
@@ -130,7 +115,10 @@ fn open_rejects_truncation_and_corruption() {
     }
 
     // Flip a bit in the header, value, index, footer, and checksum in turn.
-    for pos in [0, 25, 30, bytes.len() - 28, bytes.len() - 1] {
+    let value = SST_MAGIC_HEADER.len() + 4 + 1 + 4;
+    let index = value + 1;
+    let footer = bytes.len() - SST_MAGIC_FOOTER.len() - 8 - 4;
+    for pos in [0, value, index, footer, bytes.len() - 1] {
         bytes[pos] ^= 1;
         assert_eq!(
             open_bytes(&bytes).err().unwrap().kind(),

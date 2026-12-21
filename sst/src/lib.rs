@@ -46,8 +46,11 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
     }
 
     pub fn build_into(mut self, writer: impl Write) -> io::Result<()> {
+        self.records.reverse();
         self.records
             .sort_by(|l, r| l.key.as_ref().cmp(r.key.as_ref()));
+        self.records
+            .dedup_by(|l, r| l.key.as_ref().eq(r.key.as_ref()));
 
         let mut writer = SstWriter::new(writer);
         writer.write_header()?;
@@ -91,26 +94,31 @@ impl SstHandle {
 
     pub fn get(&mut self, key: impl AsRef<[u8]>) -> io::Result<Option<Vec<u8>>> {
         let key = key.as_ref();
+
         let Some((block_start, block_end)) = self.find_block(key) else {
             return Ok(None);
         };
         let block = self.reader.read_range(block_start, block_end)?;
+
         let mut input = block.as_slice();
-        let mut found = None;
-        while !input.is_empty() {
+        let found = loop {
+            if input.is_empty() {
+                break None;
+            }
+
             let record_key = read_preflen(&mut input)?;
             let value = read_preflen(&mut input)?;
             match record_key.cmp(key) {
                 Ordering::Less => continue,
-                Ordering::Equal => found = Some(value),
-                Ordering::Greater => break,
+                Ordering::Equal => break Some(value),
+                Ordering::Greater => break None,
             }
-        }
+        };
+
         Ok(found.map(<[u8]>::to_vec))
     }
 
     fn find_block(&self, key: &[u8]) -> Option<(u64, u64)> {
-        // Equal keys can span multiple blocks. Pick the last possible match.
         let next = self
             .index
             .partition_point(|entry| entry.key.as_slice() <= key);
@@ -126,8 +134,8 @@ struct SstMeta {
     crc: u32,
 }
 
-const SST_MAGIC_HEADER: &[u8] = b"\x42SSTGODEEPHEADER";
-const SST_MAGIC_FOOTER: &[u8] = b"\x42SSTGODEEPFOOTER";
+const SST_MAGIC_HEADER: &[u8] = b"\x42SSTGODIPPERHEADER";
+const SST_MAGIC_FOOTER: &[u8] = b"\x42SSTGODIPPERFOOTER";
 const SST_TARGET_BLOCK_SIZE: u64 = 4096;
 
 fn read_array<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
