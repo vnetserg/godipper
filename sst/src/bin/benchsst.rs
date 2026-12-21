@@ -12,7 +12,7 @@ struct Args {
     #[arg(long)]
     input: PathBuf,
 
-    /// Number of lookups (1k = 1000).
+    /// Number of lookups (k = thousand, m = million, g = billion).
     #[arg(long, value_parser = common::parse_count)]
     lookup_count: usize,
 

@@ -16,11 +16,12 @@ struct Args {
     #[arg(long, value_parser = parse_size)]
     value_size: RangeInclusive<u32>,
 
-    /// Number of records (1k = 1000).
+    /// Number of records (k = thousand, m = million, g = billion).
     #[arg(long, value_parser = common::parse_count)]
     record_count: usize,
 
-    /// Maximum records to sort in memory at once (1k = 1000). Defaults to one batch.
+    /// Maximum records to sort in memory at once (k = thousand, m = million, g = billion).
+    /// Defaults to one batch.
     /// The SST builder also keeps the sparse block index in memory.
     #[arg(long, value_parser = common::parse_count)]
     batch_size: Option<usize>,
