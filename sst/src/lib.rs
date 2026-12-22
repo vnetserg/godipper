@@ -96,7 +96,7 @@ struct IndexRecord<K> {
 
 pub struct SstHandle {
     reader: SstReader,
-    index_offset: u64,
+    meta: SstMeta,
     index: Vec<IndexRecord<Vec<u8>>>,
 }
 
@@ -110,9 +110,20 @@ impl SstHandle {
 
         Ok(Self {
             reader,
-            index_offset: meta.index_offset,
+            meta,
             index,
         })
+    }
+
+    pub fn range_inclusive(&self) -> (&[u8], &[u8]) {
+        (
+            self.index.first().as_ref().unwrap().key.as_slice(),
+            self.index.last().as_ref().unwrap().key.as_slice(),
+        )
+    }
+
+    pub fn record_count(&self) -> u64 {
+        self.meta.record_count
     }
 
     pub fn get(&mut self, key: impl AsRef<[u8]>) -> io::Result<Option<Vec<u8>>> {
@@ -164,7 +175,7 @@ impl SstHandle {
         let end = self
             .index
             .get(i + 1)
-            .map_or(self.index_offset, |r| r.offset);
+            .map_or(self.meta.index_offset, |r| r.offset);
         (self.index[i].offset, end)
     }
 }
@@ -172,6 +183,7 @@ impl SstHandle {
 struct SstMeta {
     index_offset: u64,
     footer_offset: u64,
+    record_count: u64,
     crc: u32,
 }
 
@@ -217,7 +229,7 @@ impl SstReader {
     }
 
     fn read_meta(&self) -> io::Result<SstMeta> {
-        const FOOTER_LEN: usize = SST_MAGIC_FOOTER.len() + 8 + 4;
+        const FOOTER_LEN: usize = SST_MAGIC_FOOTER.len() + 8 + 8 + 4;
 
         let footer_offset = self
             .file
@@ -231,6 +243,7 @@ impl SstReader {
             .strip_prefix(SST_MAGIC_FOOTER)
             .ok_or_else(data_error)?;
         let index_offset = u64::from_le_bytes(read_array(&mut input)?);
+        let record_count = u64::from_le_bytes(read_array(&mut input)?);
         let crc = u32::from_le_bytes(read_array(&mut input)?);
         if !(SST_MAGIC_HEADER.len() as u64..=footer_offset).contains(&index_offset) {
             return Err(data_error());
@@ -238,13 +251,14 @@ impl SstReader {
         Ok(SstMeta {
             index_offset,
             footer_offset,
+            record_count,
             crc,
         })
     }
 
     fn verify_crc(&self, meta: &SstMeta) -> io::Result<()> {
         // The checksum covers everything up to its own four bytes.
-        let end = meta.footer_offset + SST_MAGIC_FOOTER.len() as u64 + 8;
+        let end = meta.footer_offset + SST_MAGIC_FOOTER.len() as u64 + 8 + 8;
         let mut crc = CrcHasher::new();
         let mut buffer = [0; 64 * 1024];
         let mut offset = 0;
@@ -300,6 +314,9 @@ struct SstWriter<W, K> {
     index: Vec<IndexRecord<K>>,
     current_offset: u64,
     last_block_offset: u64,
+    mb_last_key: Option<K>,
+    last_key_offset: u64,
+    record_count: u64,
 }
 
 impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
@@ -310,6 +327,9 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
             index: Vec::new(),
             current_offset: 0,
             last_block_offset: 0,
+            mb_last_key: None,
+            last_key_offset: 0,
+            record_count: 0,
         }
     }
 
@@ -318,7 +338,8 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
     }
 
     fn write_record(&mut self, key: K, value: &[u8]) -> io::Result<()> {
-        let start_offset = self.current_offset;
+        self.record_count += 1;
+        self.last_key_offset = self.current_offset;
 
         self.write_preflen(key.as_ref())?;
         self.write_preflen(value)?;
@@ -328,15 +349,24 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
         {
             self.index.push(IndexRecord {
                 key,
-                offset: start_offset,
+                offset: self.last_key_offset,
             });
-            self.last_block_offset = start_offset;
+            self.last_block_offset = self.last_key_offset;
+        } else {
+            self.mb_last_key = Some(key);
         }
 
         Ok(())
     }
 
     fn write_index_and_footer(mut self) -> io::Result<()> {
+        if self.last_block_offset != self.last_key_offset {
+            self.index.push(IndexRecord {
+                key: self.mb_last_key.take().unwrap(),
+                offset: self.last_key_offset,
+            });
+        }
+
         let index_offset = self.current_offset;
 
         for entry in std::mem::take(&mut self.index) {
@@ -346,6 +376,7 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
 
         self.write(SST_MAGIC_FOOTER)?;
         self.write(&index_offset.to_le_bytes())?;
+        self.write(&self.record_count.to_le_bytes())?;
         self.inner.write_all(&self.crc.finalize().to_le_bytes())?;
         self.inner.flush()
     }
