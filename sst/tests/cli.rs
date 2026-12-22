@@ -63,7 +63,7 @@ fn rejects_invalid_ranges_and_impossible_record_counts() {
     }
 }
 
-fn generate_batched(key_size: &str, count: &str, batch: &str) -> SstHandle {
+fn generate_batched(key_size: &str, count: &str, batch: &str) -> SstHandle<Vec<u8>> {
     let path = temp_path();
     let output = generate(&path, key_size, count)
         .args(["--batch-size", batch])

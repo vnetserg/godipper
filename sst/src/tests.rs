@@ -4,21 +4,86 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-fn open_table(write: impl FnOnce(&Path)) -> io::Result<SstHandle> {
+fn with_temp_file<T>(create: impl FnOnce(&Path) -> T) -> T {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
         "sst-test-{}-{}",
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     ));
-    write(&path);
-    let table = SstHandle::open(&path);
+    let result = create(&path);
     fs::remove_file(path).unwrap();
-    table
+    result
 }
 
-fn open_bytes(bytes: &[u8]) -> io::Result<SstHandle> {
-    open_table(|path| File::create_new(path).unwrap().write_all(bytes).unwrap())
+fn open_bytes(bytes: &[u8]) -> io::Result<SstHandle<Vec<u8>>> {
+    with_temp_file(|path| {
+        File::create_new(path).unwrap().write_all(bytes).unwrap();
+        SstHandle::open(path)
+    })
+}
+
+fn reopen_table<K: AsRef<[u8]>, V: AsRef<[u8]>>(builder: SstBuilder<K, V>) -> SstHandle<Vec<u8>> {
+    with_temp_file(|path| {
+        builder.build_into_file(path).unwrap();
+        SstHandle::open(path).unwrap()
+    })
+}
+
+fn assert_empty_table<K: AsRef<[u8]>>(mut table: SstHandle<K>) {
+    assert_eq!(table.record_count(), 0);
+    assert_eq!(table.range_inclusive(), None);
+    assert_eq!(table.get("").unwrap(), None);
+    assert_eq!(table.get("missing").unwrap(), None);
+    table.scan(|_, _| panic!("unexpected record")).unwrap();
+}
+
+fn scan_records<K: AsRef<[u8]>>(table: &SstHandle<K>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut records = Vec::new();
+    table
+        .scan(|key, value| records.push((key.to_vec(), value.to_vec())))
+        .unwrap();
+    records
+}
+
+#[test]
+fn build_into_file_returns_a_readable_empty_table() {
+    let builder = SstBuilder::<&str, &str>::new();
+    let table = with_temp_file(|path| builder.build_into_file(path).unwrap());
+    assert_empty_table(table);
+}
+
+#[test]
+fn build_into_file_returns_a_searchable_table_with_borrowed_keys() {
+    let mut builder = SstBuilder::new();
+    builder.add("z", "last");
+    builder.add("a", "old");
+    builder.add("m", "middle");
+    builder.add("a", "first");
+    let mut table: SstHandle<&str> = with_temp_file(|path| builder.build_into_file(path).unwrap());
+
+    assert_eq!(table.record_count(), 3);
+    assert_eq!(table.range_inclusive(), Some((&b"a"[..], &b"z"[..])));
+    assert_eq!(table.get("a").unwrap(), Some(b"first".to_vec()));
+    assert_eq!(table.get("m").unwrap(), Some(b"middle".to_vec()));
+    assert_eq!(table.get("n").unwrap(), None);
+    assert_eq!(table.get("z").unwrap(), Some(b"last".to_vec()));
+}
+
+#[test]
+fn build_into_file_and_open_scan_the_same_records_across_blocks() {
+    let mut builder = SstBuilder::new();
+    builder.add([3], vec![30]);
+    builder.add([1], vec![10; 4096]);
+    builder.add([2], vec![20; 4096]);
+    let (built, reopened) = with_temp_file(|path| {
+        let built = builder.build_into_file(path).unwrap();
+        (built, SstHandle::open(path).unwrap())
+    });
+
+    let records = scan_records(&built);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records, scan_records(&reopened));
 }
 
 #[test]
@@ -27,19 +92,14 @@ fn empty_table_has_no_matches() {
     SstBuilder::<&str, &str>::new()
         .build_into(&mut bytes)
         .unwrap();
-    let mut table = open_bytes(&bytes).unwrap();
-    assert_eq!(table.record_count(), 0);
-    assert_eq!(table.range_inclusive(), None);
-    assert_eq!(table.get("").unwrap(), None);
-    assert_eq!(table.get("missing").unwrap(), None);
-    table.scan(|_, _| panic!("unexpected record")).unwrap();
+    assert_empty_table(open_bytes(&bytes).unwrap());
 }
 
 #[test]
 fn single_record_is_both_ends_of_the_range() {
     let mut builder = SstBuilder::new();
     builder.add("key", "value");
-    let table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+    let table = reopen_table(builder);
 
     assert_eq!(table.record_count(), 1);
     assert_eq!(table.range_inclusive(), Some((&b"key"[..], &b"key"[..])));
@@ -65,14 +125,10 @@ fn scan_visits_all_records_in_key_order_across_blocks() {
     builder.add("z", vec![3]);
     builder.add("", vec![1; 8192]);
     builder.add("a", vec![]);
-    let table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+    let table = reopen_table(builder);
 
-    let mut records = Vec::new();
-    table
-        .scan(|key, value| records.push((key.to_vec(), value.to_vec())))
-        .unwrap();
     assert_eq!(
-        records,
+        scan_records(&table),
         vec![
             (vec![], vec![1; 8192]),
             (b"a".to_vec(), vec![]),
@@ -88,7 +144,7 @@ fn unsorted_binary_records_round_trip() {
     builder.add(b"ab\0", b"\0\xfe");
     builder.add(b"", b"empty key");
     builder.add(b"ab", b"prefix");
-    let mut table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+    let mut table = reopen_table(builder);
 
     assert_eq!(table.record_count(), 4);
     assert_eq!(table.range_inclusive(), Some((&b""[..], &b"\xff"[..])));
@@ -107,7 +163,7 @@ fn lookups_stay_in_the_selected_block() {
     builder.add("b", vec![2; 4087]); // Two lengths and a one-byte key fill 4096 bytes.
     builder.add("f", vec![6]);
     builder.add("c", vec![3]);
-    let mut table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+    let mut table = reopen_table(builder);
 
     let start = SST_MAGIC_HEADER.len() as u64;
     assert_eq!(table.find_block(b"b"), Some((start, start + 4096)));
@@ -129,7 +185,7 @@ fn repeated_keys_return_the_last_value_added() {
     builder.add("a", vec![3]);
     builder.add("b", vec![4; 4096]);
     builder.add("b", vec![5]);
-    let mut table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+    let mut table = reopen_table(builder);
 
     assert_eq!(table.record_count(), 2);
     assert_eq!(table.get("a").unwrap(), Some(vec![3]));
@@ -142,7 +198,7 @@ fn many_blocks_round_trip_across_checksum_chunks() {
     for i in (0..1000u16).rev() {
         builder.add((2 * i).to_be_bytes(), vec![i as u8; 100]);
     }
-    let mut table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+    let mut table = reopen_table(builder);
     for i in 0..1000u16 {
         assert_eq!(
             table.get((2 * i).to_be_bytes()).unwrap(),

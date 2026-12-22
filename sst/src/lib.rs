@@ -6,7 +6,11 @@
 //! u32s and offsets are little-endian u64s.
 
 use std::{
-    cmp::Ordering, fs::File, io::{self, BufWriter, Write}, os::unix::fs::FileExt, path::Path,
+    cmp::Ordering,
+    fs::File,
+    io::{self, BufWriter, Write},
+    os::unix::fs::FileExt,
+    path::Path,
 };
 
 use crc32fast::Hasher as CrcHasher;
