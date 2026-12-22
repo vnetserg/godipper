@@ -6,11 +6,7 @@
 //! u32s and offsets are little-endian u64s.
 
 use std::{
-    cmp::Ordering,
-    fs::File,
-    io::{self, BufWriter, Write},
-    os::unix::fs::FileExt,
-    path::Path,
+    cmp::Ordering, fs::File, io::{self, BufWriter, Write}, os::unix::fs::FileExt, path::Path,
 };
 
 use crc32fast::Hasher as CrcHasher;
@@ -44,7 +40,23 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
         self.records.push(Record { key, value });
     }
 
-    pub fn build_into(mut self, writer: impl Write) -> io::Result<()> {
+    pub fn build_into(self, writer: impl Write) -> io::Result<()> {
+        self.build_inner(writer).map(|_| ())
+    }
+
+    pub fn build_into_file(self, path: &Path) -> io::Result<SstHandle<K>> {
+        let mut file = File::create_new(path)?;
+        let (meta, index) = self.build_inner(BufWriter::new(&mut file))?;
+        file.sync_data()?;
+
+        Ok(SstHandle {
+            reader: SstReader::new(File::open(path)?),
+            meta,
+            index,
+        })
+    }
+
+    fn build_inner(mut self, writer: impl Write) -> io::Result<(SstMeta, SstIndex<K>)> {
         self.records.reverse();
         self.records
             .sort_by(|l, r| l.key.as_ref().cmp(r.key.as_ref()));
@@ -57,10 +69,6 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
             writer.write_record(record.key, record.value.as_ref())?;
         }
         writer.write_index_and_footer()
-    }
-
-    pub fn build_into_file(self, path: &Path) -> io::Result<()> {
-        self.build_into(BufWriter::new(File::create_new(path)?))
     }
 }
 
@@ -85,22 +93,24 @@ impl<W: Write, K: AsRef<[u8]>> SstSortedBuilder<W, K> {
     }
 
     pub fn finalize(self) -> io::Result<()> {
-        self.writer.write_index_and_footer()
+        self.writer.write_index_and_footer().map(|_| ())
     }
 }
+
+type SstIndex<K> = Vec<IndexRecord<K>>;
 
 struct IndexRecord<K> {
     key: K,
     offset: u64,
 }
 
-pub struct SstHandle {
+pub struct SstHandle<K> {
     reader: SstReader,
     meta: SstMeta,
-    index: Vec<IndexRecord<Vec<u8>>>,
+    index: SstIndex<K>,
 }
 
-impl SstHandle {
+impl SstHandle<Vec<u8>> {
     pub fn open(path: &Path) -> io::Result<Self> {
         let reader = SstReader::new(File::open(path)?);
         let meta = reader.read_meta()?;
@@ -114,10 +124,12 @@ impl SstHandle {
             index,
         })
     }
+}
 
+impl<K: AsRef<[u8]>> SstHandle<K> {
     pub fn range_inclusive(&self) -> Option<(&[u8], &[u8])> {
         match (self.index.first(), self.index.last()) {
-            (Some(first), Some(last)) => Some((first.key.as_slice(), last.key.as_slice())),
+            (Some(first), Some(last)) => Some((first.key.as_ref(), last.key.as_ref())),
             _ => None,
         }
     }
@@ -167,7 +179,7 @@ impl SstHandle {
     fn find_block(&self, key: &[u8]) -> Option<(u64, u64)> {
         let next = self
             .index
-            .partition_point(|entry| entry.key.as_slice() <= key);
+            .partition_point(|entry| entry.key.as_ref() <= key);
         Some(self.block_bounds(next.checked_sub(1)?))
     }
 
@@ -359,7 +371,7 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
         Ok(())
     }
 
-    fn write_index_and_footer(mut self) -> io::Result<()> {
+    fn write_index_and_footer(mut self) -> io::Result<(SstMeta, SstIndex<K>)> {
         if self.last_block_offset != self.last_key_offset {
             self.index.push(IndexRecord {
                 key: self.mb_last_key.take().unwrap(),
@@ -374,11 +386,23 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
             self.write(&entry.offset.to_le_bytes())?;
         }
 
+        let footer_offset = self.current_offset;
+
         self.write(SST_MAGIC_FOOTER)?;
         self.write(&index_offset.to_le_bytes())?;
         self.write(&self.record_count.to_le_bytes())?;
-        self.inner.write_all(&self.crc.finalize().to_le_bytes())?;
-        self.inner.flush()
+
+        let crc = self.crc.finalize();
+        self.inner.write_all(&crc.to_le_bytes())?;
+        self.inner.flush()?;
+
+        let meta = SstMeta {
+            index_offset,
+            footer_offset,
+            record_count: self.record_count,
+            crc,
+        };
+        Ok((meta, self.index))
     }
 
     fn write_preflen(&mut self, data: &[u8]) -> io::Result<()> {

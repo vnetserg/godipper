@@ -24,7 +24,7 @@ struct Args {
 }
 
 fn prepare_lookups(
-    table: &SstHandle,
+    table: &SstHandle<Vec<u8>>,
     count: usize,
     hit_count: usize,
 ) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
