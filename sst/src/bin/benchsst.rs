@@ -31,14 +31,14 @@ fn prepare_lookups(
     let mut keys = Vec::new();
     keys.try_reserve_exact(count)?;
     if hit_count > 0 {
-        let mut records = 0;
-        table.scan(|_, _| records += 1)?;
-        if records == 0 {
+        if table.record_count() == 0 {
             return Err("cannot sample hits from an empty SST".into());
         }
 
         // Sample with replacement, then collect all selected keys in one forward scan.
-        let mut indices: Vec<_> = (0..hit_count).map(|_| fastrand::usize(..records)).collect();
+        let mut indices: Vec<_> = (0..hit_count)
+            .map(|_| fastrand::usize(..table.record_count() as usize))
+            .collect();
         indices.sort_unstable();
         let mut selected = indices.into_iter().peekable();
         let mut index = 0;
