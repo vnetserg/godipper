@@ -28,9 +28,35 @@ fn empty_table_has_no_matches() {
         .build_into(&mut bytes)
         .unwrap();
     let mut table = open_bytes(&bytes).unwrap();
+    assert_eq!(table.record_count(), 0);
+    assert_eq!(table.range_inclusive(), None);
     assert_eq!(table.get("").unwrap(), None);
     assert_eq!(table.get("missing").unwrap(), None);
     table.scan(|_, _| panic!("unexpected record")).unwrap();
+}
+
+#[test]
+fn single_record_is_both_ends_of_the_range() {
+    let mut builder = SstBuilder::new();
+    builder.add("key", "value");
+    let table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
+
+    assert_eq!(table.record_count(), 1);
+    assert_eq!(table.range_inclusive(), Some((&b"key"[..], &b"key"[..])));
+}
+
+#[test]
+fn sorted_table_includes_the_last_key_when_it_starts_a_new_block() {
+    let mut bytes = Vec::new();
+    let mut builder = SstSortedBuilder::open(&mut bytes).unwrap();
+    builder.append("a", "").unwrap();
+    builder.append("b", "").unwrap();
+    builder.append("c", vec![0; 4096]).unwrap();
+    builder.finalize().unwrap();
+    let table = open_bytes(&bytes).unwrap();
+
+    assert_eq!(table.record_count(), 3);
+    assert_eq!(table.range_inclusive(), Some((&b"a"[..], &b"c"[..])));
 }
 
 #[test]
@@ -64,6 +90,8 @@ fn unsorted_binary_records_round_trip() {
     builder.add(b"ab", b"prefix");
     let mut table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
 
+    assert_eq!(table.record_count(), 4);
+    assert_eq!(table.range_inclusive(), Some((&b""[..], &b"\xff"[..])));
     assert_eq!(table.get(b"ab").unwrap(), Some(b"prefix".to_vec()));
     assert_eq!(table.get(b"").unwrap(), Some(b"empty key".to_vec()));
     assert_eq!(table.get(b"\xff").unwrap(), Some(Vec::new()));
@@ -103,6 +131,7 @@ fn repeated_keys_return_the_last_value_added() {
     builder.add("b", vec![5]);
     let mut table = open_table(|path| builder.build_into_file(path).unwrap()).unwrap();
 
+    assert_eq!(table.record_count(), 2);
     assert_eq!(table.get("a").unwrap(), Some(vec![3]));
     assert_eq!(table.get("b").unwrap(), Some(vec![5]));
 }
@@ -137,11 +166,12 @@ fn open_rejects_truncation_and_corruption() {
         );
     }
 
-    // Flip a bit in the header, value, index, footer, and checksum in turn.
+    // Flip a bit in the header, value, index, footer magic, record count, and checksum.
     let value = SST_MAGIC_HEADER.len() + 4 + 1 + 4;
     let index = value + 1;
-    let footer = bytes.len() - SST_MAGIC_FOOTER.len() - 8 - 4;
-    for pos in [0, value, index, footer, bytes.len() - 1] {
+    let record_count = bytes.len() - 4 - 8;
+    let footer = record_count - 8 - SST_MAGIC_FOOTER.len();
+    for pos in [0, value, index, footer, record_count, bytes.len() - 1] {
         bytes[pos] ^= 1;
         assert_eq!(
             open_bytes(&bytes).err().unwrap().kind(),
