@@ -381,7 +381,8 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
 
         let index_offset = self.current_offset;
 
-        for entry in std::mem::take(&mut self.index) {
+        let index = std::mem::take(&mut self.index);
+        for entry in index.iter() {
             self.write_preflen(entry.key.as_ref())?;
             self.write(&entry.offset.to_le_bytes())?;
         }
@@ -402,7 +403,7 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
             record_count: self.record_count,
             crc,
         };
-        Ok((meta, self.index))
+        Ok((meta, index))
     }
 
     fn write_preflen(&mut self, data: &[u8]) -> io::Result<()> {
