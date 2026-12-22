@@ -115,11 +115,11 @@ impl SstHandle {
         })
     }
 
-    pub fn range_inclusive(&self) -> (&[u8], &[u8]) {
-        (
-            self.index.first().as_ref().unwrap().key.as_slice(),
-            self.index.last().as_ref().unwrap().key.as_slice(),
-        )
+    pub fn range_inclusive(&self) -> Option<(&[u8], &[u8])> {
+        match (self.index.first(), self.index.last()) {
+            (Some(first), Some(last)) => Some((first.key.as_slice(), last.key.as_slice())),
+            _ => None,
+        }
     }
 
     pub fn record_count(&self) -> u64 {
