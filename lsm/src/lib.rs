@@ -35,7 +35,9 @@ impl Encode for LsmValue {
 }
 
 impl Decode for LsmValue {
-    fn decode(bytes: &[u8]) -> Result<Self, ()> {
+    type Error = ();
+
+    fn decode(bytes: &[u8]) -> Result<Self, Self::Error> {
         match bytes {
             [1, value @ ..] => Ok(Self::Some(value.to_vec())),
             [0] => Ok(Self::Tombstone),
@@ -45,7 +47,6 @@ impl Decode for LsmValue {
 }
 
 struct LsmIndex {
-    // Newest first so a tombstone hides any older versions.
     tables: Vec<SstHandle<Vec<u8>>>,
 }
 

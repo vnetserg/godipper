@@ -19,10 +19,7 @@ use crc32fast::Hasher as CrcHasher;
 mod tests;
 
 pub trait Encode {
-    /// The exact number of bytes that `encode` will write, excluding the SST length prefix.
     fn encoded_len(&self) -> usize;
-
-    /// Write the value payload. Returning success with a different length is an error.
     fn encode(&self, writer: impl Write) -> io::Result<()>;
 }
 
@@ -37,16 +34,15 @@ impl<T: AsRef<[u8]>> Encode for T {
 }
 
 pub trait Decode: Sized {
-    /// Decode one complete payload. A rejected payload becomes `InvalidData` in `get`.
-    #[expect(
-        clippy::result_unit_err,
-        reason = "all decode failures mean invalid data"
-    )]
-    fn decode(bytes: &[u8]) -> Result<Self, ()>;
+    type Error;
+
+    fn decode(bytes: &[u8]) -> Result<Self, Self::Error>;
 }
 
 impl Decode for Vec<u8> {
-    fn decode(bytes: &[u8]) -> Result<Self, ()> {
+    type Error = std::convert::Infallible;
+
+    fn decode(bytes: &[u8]) -> Result<Self, Self::Error> {
         Ok(bytes.to_vec())
     }
 }
@@ -129,7 +125,6 @@ impl<W: Write, K: AsRef<[u8]>> SstSortedBuilder<W, K> {
         SstSortedBuilder::open(writer)
     }
 
-    /// An error may leave a partial record in the output, so the builder must be discarded.
     pub fn append(&mut self, key: K, value: impl Encode) -> io::Result<()> {
         self.check_state()?;
         self.failed = true;
@@ -158,7 +153,7 @@ struct IndexRecord<K> {
     offset: u64,
 }
 
-pub struct SstHandle<K> {
+pub struct SstHandle<K = Vec<u8>> {
     reader: SstReader,
     meta: SstMeta,
     index: SstIndex<K>,
@@ -219,7 +214,7 @@ impl<K: AsRef<[u8]>> SstHandle<K> {
             .transpose()
     }
 
-    pub fn scan(&self, mut visit: impl FnMut(&[u8], &[u8])) -> io::Result<()> {
+    pub fn for_each(&self, mut visit: impl FnMut(&[u8], &[u8])) -> io::Result<()> {
         for i in 0..self.index.len() {
             let (start, end) = self.block_bounds(i);
             let block = self.reader.read_range(start, end)?;

@@ -42,7 +42,7 @@ fn prepare_lookups(
         indices.sort_unstable();
         let mut selected = indices.into_iter().peekable();
         let mut index = 0;
-        table.scan(|key, _| {
+        table.for_each(|key, _| {
             while selected.next_if_eq(&index).is_some() {
                 keys.push(key.to_vec());
             }

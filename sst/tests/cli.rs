@@ -38,7 +38,7 @@ fn generates_the_requested_number_of_distinct_records_despite_collisions() {
     let mut key_sizes = HashSet::new();
     let mut value_sizes = HashSet::new();
     table
-        .scan(|key, value| {
+        .for_each(|key, value| {
             assert!(keys.insert(key.to_vec()));
             key_sizes.insert(key.len());
             value_sizes.insert(value.len());
@@ -79,7 +79,7 @@ fn generate_batched(key_size: &str, count: &str, batch: &str) -> SstHandle<Vec<u
 fn each_batch_samples_its_own_key_interval() {
     let table = generate_batched("1", "128", "32");
     let mut keys = Vec::new();
-    table.scan(|key, _| keys.push(key[0])).unwrap();
+    table.for_each(|key, _| keys.push(key[0])).unwrap();
     assert_eq!(keys.len(), 128);
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
     for (i, key) in keys.iter().enumerate() {
@@ -93,7 +93,7 @@ fn batches_preserve_order_and_lengths_across_the_last_partial_batch() {
     let mut previous = Vec::new();
     let mut count = 0;
     table
-        .scan(|key, value| {
+        .for_each(|key, value| {
             assert!(previous.as_slice() < key);
             assert!((8..=12).contains(&key.len()));
             assert!((64..=65).contains(&value.len()));
@@ -108,7 +108,7 @@ fn batches_preserve_order_and_lengths_across_the_last_partial_batch() {
 fn batches_can_use_every_key_in_a_variable_length_space() {
     let table = generate_batched("0-1", "257", "100");
     let mut keys = Vec::new();
-    table.scan(|key, _| keys.push(key.to_vec())).unwrap();
+    table.for_each(|key, _| keys.push(key.to_vec())).unwrap();
     assert_eq!(keys.len(), 257);
     assert!(keys[0].is_empty());
     for (i, key) in keys[1..].iter().enumerate() {
@@ -119,7 +119,7 @@ fn batches_can_use_every_key_in_a_variable_length_space() {
 #[test]
 fn zero_records_still_produce_a_valid_sst() {
     let table = generate_batched("8", "0", "1");
-    table.scan(|_, _| panic!("unexpected record")).unwrap();
+    table.for_each(|_, _| panic!("unexpected record")).unwrap();
 }
 
 #[test]

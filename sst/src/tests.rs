@@ -35,13 +35,13 @@ fn assert_empty_table<K: AsRef<[u8]>>(table: SstHandle<K>) {
     assert_eq!(table.range_inclusive(), None);
     assert_eq!(table.get::<Vec<u8>>("").unwrap(), None);
     assert_eq!(table.get::<Vec<u8>>("missing").unwrap(), None);
-    table.scan(|_, _| panic!("unexpected record")).unwrap();
+    table.for_each(|_, _| panic!("unexpected record")).unwrap();
 }
 
 fn scan_records<K: AsRef<[u8]>>(table: &SstHandle<K>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut records = Vec::new();
     table
-        .scan(|key, value| records.push((key.to_vec(), value.to_vec())))
+        .for_each(|key, value| records.push((key.to_vec(), value.to_vec())))
         .unwrap();
     records
 }
@@ -61,12 +61,18 @@ impl Encode for Pair {
 }
 
 impl Decode for Pair {
-    fn decode(bytes: &[u8]) -> Result<Self, ()> {
-        match bytes {
-            &[a, b] => Ok(Self(a, b)),
-            _ => Err(()),
-        }
+    type Error = std::array::TryFromSliceError;
+
+    fn decode(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let [a, b] = <[u8; 2]>::try_from(bytes)?;
+        Ok(Self(a, b))
     }
+}
+
+#[test]
+fn byte_vectors_decode_infallibly() {
+    let decoded: Result<_, std::convert::Infallible> = Vec::<u8>::decode(b"\0\xff");
+    assert_eq!(decoded, Ok(vec![0, 0xff]));
 }
 
 #[test]
@@ -401,7 +407,7 @@ fn record_lengths_cannot_cross_the_block_boundary() {
     let result = open_bytes(&bytes).and_then(|table| table.get::<Vec<u8>>("a"));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
 
-    let scan = open_bytes(&bytes).and_then(|table| table.scan(|_, _| {}));
+    let scan = open_bytes(&bytes).and_then(|table| table.for_each(|_, _| {}));
     assert_eq!(scan.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
