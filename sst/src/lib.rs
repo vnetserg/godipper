@@ -19,7 +19,10 @@ use crc32fast::Hasher as CrcHasher;
 mod tests;
 
 pub trait Encode {
+    /// The exact number of bytes that `encode` will write, excluding the SST length prefix.
     fn encoded_len(&self) -> usize;
+
+    /// Write the value payload. Returning success with a different length is an error.
     fn encode(&self, writer: impl Write) -> io::Result<()>;
 }
 
@@ -34,6 +37,11 @@ impl<T: AsRef<[u8]>> Encode for T {
 }
 
 pub trait Decode: Sized {
+    /// Decode one complete payload. A rejected payload becomes `InvalidData` in `get`.
+    #[expect(
+        clippy::result_unit_err,
+        reason = "all decode failures mean invalid data"
+    )]
     fn decode(bytes: &[u8]) -> Result<Self, ()>;
 }
 
@@ -103,13 +111,17 @@ impl<K: AsRef<[u8]>, V: Encode> SstBuilder<K, V> {
 
 pub struct SstSortedBuilder<W, K> {
     writer: SstWriter<W, K>,
+    failed: bool,
 }
 
 impl<W: Write, K: AsRef<[u8]>> SstSortedBuilder<W, K> {
     pub fn open(writer: W) -> io::Result<Self> {
         let mut writer = SstWriter::new(writer);
         writer.write_header()?;
-        Ok(Self { writer })
+        Ok(Self {
+            writer,
+            failed: false,
+        })
     }
 
     pub fn open_file(path: &Path) -> io::Result<SstSortedBuilder<impl Write, K>> {
@@ -117,12 +129,25 @@ impl<W: Write, K: AsRef<[u8]>> SstSortedBuilder<W, K> {
         SstSortedBuilder::open(writer)
     }
 
+    /// An error may leave a partial record in the output, so the builder must be discarded.
     pub fn append(&mut self, key: K, value: impl Encode) -> io::Result<()> {
-        self.writer.write_record(key, value)
+        self.check_state()?;
+        self.failed = true;
+        self.writer.write_record(key, value)?;
+        self.failed = false;
+        Ok(())
     }
 
     pub fn finalize(self) -> io::Result<()> {
+        self.check_state()?;
         self.writer.write_index_and_footer().map(|_| ())
+    }
+
+    fn check_state(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("a previous SST append failed"));
+        }
+        Ok(())
     }
 }
 
@@ -167,7 +192,7 @@ impl<K: AsRef<[u8]>> SstHandle<K> {
         self.meta.record_count
     }
 
-    pub fn get<V: Decode>(&mut self, key: impl AsRef<[u8]>) -> io::Result<Option<V>> {
+    pub fn get<V: Decode>(&self, key: impl AsRef<[u8]>) -> io::Result<Option<V>> {
         let key = key.as_ref();
 
         let Some((block_start, block_end)) = self.find_block(key) else {
@@ -189,7 +214,8 @@ impl<K: AsRef<[u8]>> SstHandle<K> {
             }
         };
 
-        found.map(|bytes| V::decode(bytes).map_err(|_| data_error()))
+        found
+            .map(|bytes| V::decode(bytes).map_err(|_| data_error()))
             .transpose()
     }
 
@@ -438,17 +464,25 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
 
     fn write_preflen(&mut self, value: &impl Encode) -> io::Result<()> {
         let len = u32::try_from(value.encoded_len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        self.write(&len.to_le_bytes())?;
-        value.encode(self)
+        self.write_all(&len.to_le_bytes())?;
+        let start = self.current_offset;
+        value.encode(&mut *self)?;
+        if self.current_offset - start != u64::from(len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "encoded length differs from encoded_len()",
+            ));
+        }
+        Ok(())
     }
 }
 
 impl<W: Write, K> Write for SstWriter<W, K> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.crc.update(buf);
-        self.current_offset += buf.len() as u64;
-        self.inner.write_all(buf)?;
-        Ok(buf.len())
+        let n = self.inner.write(buf)?;
+        self.crc.update(&buf[..n]);
+        self.current_offset += n as u64;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {

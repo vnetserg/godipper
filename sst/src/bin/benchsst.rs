@@ -64,14 +64,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("--hit-rate must be between 0 and 1".into());
     }
 
-    let mut table = SstHandle::open(&args.input)?;
+    let table = SstHandle::open(&args.input)?;
     let hit_count = (args.lookup_count as f64 * args.hit_rate).round() as usize;
     let keys = prepare_lookups(&table, args.lookup_count, hit_count)?;
 
     let mut hits = 0usize;
     let start = Instant::now();
     for key in &keys {
-        if black_box(table.get(key)?).is_some() {
+        if black_box(table.get::<Vec<u8>>(key)?).is_some() {
             hits += 1;
         }
     }
