@@ -18,6 +18,31 @@ use crc32fast::Hasher as CrcHasher;
 #[cfg(test)]
 mod tests;
 
+pub trait Encode {
+    fn encoded_len(&self) -> usize;
+    fn encode(&self, writer: impl Write) -> io::Result<()>;
+}
+
+impl<T: AsRef<[u8]>> Encode for T {
+    fn encoded_len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    fn encode(&self, mut writer: impl Write) -> io::Result<()> {
+        writer.write_all(self.as_ref())
+    }
+}
+
+pub trait Decode: Sized {
+    fn decode(bytes: &[u8]) -> Result<Self, ()>;
+}
+
+impl Decode for Vec<u8> {
+    fn decode(bytes: &[u8]) -> Result<Self, ()> {
+        Ok(bytes.to_vec())
+    }
+}
+
 pub struct SstBuilder<K, V> {
     records: Vec<Record<K, V>>,
 }
@@ -35,7 +60,7 @@ struct Record<K, V> {
     value: V,
 }
 
-impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
+impl<K: AsRef<[u8]>, V: Encode> SstBuilder<K, V> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -70,7 +95,7 @@ impl<K: AsRef<[u8]>, V: AsRef<[u8]>> SstBuilder<K, V> {
         let mut writer = SstWriter::new(writer);
         writer.write_header()?;
         for record in self.records {
-            writer.write_record(record.key, record.value.as_ref())?;
+            writer.write_record(record.key, record.value)?;
         }
         writer.write_index_and_footer()
     }
@@ -92,8 +117,8 @@ impl<W: Write, K: AsRef<[u8]>> SstSortedBuilder<W, K> {
         SstSortedBuilder::open(writer)
     }
 
-    pub fn append(&mut self, key: K, value: impl AsRef<[u8]>) -> io::Result<()> {
-        self.writer.write_record(key, value.as_ref())
+    pub fn append(&mut self, key: K, value: impl Encode) -> io::Result<()> {
+        self.writer.write_record(key, value)
     }
 
     pub fn finalize(self) -> io::Result<()> {
@@ -142,7 +167,7 @@ impl<K: AsRef<[u8]>> SstHandle<K> {
         self.meta.record_count
     }
 
-    pub fn get(&mut self, key: impl AsRef<[u8]>) -> io::Result<Option<Vec<u8>>> {
+    pub fn get<V: Decode>(&mut self, key: impl AsRef<[u8]>) -> io::Result<Option<V>> {
         let key = key.as_ref();
 
         let Some((block_start, block_end)) = self.find_block(key) else {
@@ -164,7 +189,8 @@ impl<K: AsRef<[u8]>> SstHandle<K> {
             }
         };
 
-        Ok(found.map(<[u8]>::to_vec))
+        found.map(|bytes| V::decode(bytes).map_err(|_| data_error()))
+            .transpose()
     }
 
     pub fn scan(&self, mut visit: impl FnMut(&[u8], &[u8])) -> io::Result<()> {
@@ -350,15 +376,15 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
     }
 
     fn write_header(&mut self) -> io::Result<()> {
-        self.write(SST_MAGIC_HEADER)
+        self.write_all(SST_MAGIC_HEADER)
     }
 
-    fn write_record(&mut self, key: K, value: &[u8]) -> io::Result<()> {
+    fn write_record(&mut self, key: K, value: impl Encode) -> io::Result<()> {
         self.record_count += 1;
         self.last_key_offset = self.current_offset;
 
-        self.write_preflen(key.as_ref())?;
-        self.write_preflen(value)?;
+        self.write_preflen(&key)?;
+        self.write_preflen(&value)?;
 
         if self.index.is_empty()
             || self.current_offset - self.last_block_offset >= SST_TARGET_BLOCK_SIZE
@@ -387,15 +413,15 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
 
         let index = std::mem::take(&mut self.index);
         for entry in index.iter() {
-            self.write_preflen(entry.key.as_ref())?;
-            self.write(&entry.offset.to_le_bytes())?;
+            self.write_preflen(&entry.key)?;
+            self.write_all(&entry.offset.to_le_bytes())?;
         }
 
         let footer_offset = self.current_offset;
 
-        self.write(SST_MAGIC_FOOTER)?;
-        self.write(&index_offset.to_le_bytes())?;
-        self.write(&self.record_count.to_le_bytes())?;
+        self.write_all(SST_MAGIC_FOOTER)?;
+        self.write_all(&index_offset.to_le_bytes())?;
+        self.write_all(&self.record_count.to_le_bytes())?;
 
         let crc = self.crc.finalize();
         self.inner.write_all(&crc.to_le_bytes())?;
@@ -410,15 +436,22 @@ impl<W: Write, K: AsRef<[u8]>> SstWriter<W, K> {
         Ok((meta, index))
     }
 
-    fn write_preflen(&mut self, data: &[u8]) -> io::Result<()> {
-        let len = u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    fn write_preflen(&mut self, value: &impl Encode) -> io::Result<()> {
+        let len = u32::try_from(value.encoded_len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         self.write(&len.to_le_bytes())?;
-        self.write(data)
+        value.encode(self)
+    }
+}
+
+impl<W: Write, K> Write for SstWriter<W, K> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.crc.update(buf);
+        self.current_offset += buf.len() as u64;
+        self.inner.write_all(buf)?;
+        Ok(buf.len())
     }
 
-    fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        self.crc.update(data);
-        self.current_offset += data.len() as u64;
-        self.inner.write_all(data)
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
